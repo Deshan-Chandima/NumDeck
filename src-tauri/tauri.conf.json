@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NumDeck",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.numdeck.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,14 +29,25 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
+    "publisher": "NumDeck",
+    "shortDescription": "Lightweight Virtual Stream Deck & Soundboard for Windows",
+    "longDescription": "Turns a standard PC Numpad into a zero-lag Stream Deck, dual-output Soundboard, and silent Script/App Launcher with <15 MB background RAM usage.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
     ],
     "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": "en-US"
       }
     }
   }

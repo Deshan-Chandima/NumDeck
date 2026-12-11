@@ -10,6 +10,7 @@ use hook::{DeckTriggerMode, HookEvent, HookManager, HookStatus, KeyInterceptActi
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager, RunEvent, State};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 #[derive(Debug, Clone, Serialize)]
 struct PageChangedPayload {
@@ -52,8 +53,12 @@ fn toggle_deck_mode(app: tauri::AppHandle, hook: State<'_, HookManager>) -> Hook
 }
 
 #[tauri::command]
-fn get_config(config: State<'_, ConfigStore>) -> AppConfig {
-    config.snapshot()
+fn get_config(app: tauri::AppHandle, config: State<'_, ConfigStore>) -> AppConfig {
+    let mut cfg = config.snapshot();
+    if let Ok(enabled) = app.autolaunch().is_enabled() {
+        cfg.settings.autostart = enabled;
+    }
+    cfg
 }
 
 #[tauri::command]
@@ -63,6 +68,17 @@ fn save_settings(
     config: State<'_, ConfigStore>,
     settings: AppSettings,
 ) -> Result<AppConfig, String> {
+    let autolaunch = app.autolaunch();
+    if settings.autostart {
+        autolaunch
+            .enable()
+            .map_err(|e| format!("Failed to enable autostart: {e}"))?;
+    } else if autolaunch.is_enabled().unwrap_or(false) {
+        autolaunch
+            .disable()
+            .map_err(|e| format!("Failed to disable autostart: {e}"))?;
+    }
+
     let trigger_mode = settings.trigger_mode;
     let updated = config.update_settings(settings)?;
     let status = hook.set_trigger_mode(trigger_mode);
@@ -175,10 +191,23 @@ fn test_action(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            // If launched at Windows startup with `--minimized`, destroy the initial
+            // WebView2 window immediately so NumDeck starts directly in the System Tray
+            // with minimal (<15 MB) RAM footprint.
+            if std::env::args().any(|arg| arg == "--minimized") {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.destroy();
+                }
+            }
+
             let app_data_dir = app
                 .path()
                 .app_data_dir()

@@ -1,6 +1,6 @@
 [package]
 name = "numdeck"
-version = "0.1.0"
+version = "1.0.0"
 description = "Lightweight Virtual Stream Deck & Soundboard for Windows"
 authors = ["NumDeck"]
 edition = "2021"

@@ -1,7 +1,7 @@
 {
   "name": "numdeck",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Lightweight Virtual Stream Deck & Soundboard for Windows",
   "type": "module",
   "scripts": {
