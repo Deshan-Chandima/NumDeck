@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   X,
@@ -10,8 +11,10 @@ import {
   AppWindow,
   Terminal,
   Keyboard,
+  Search,
+  RefreshCw,
 } from "lucide-react";
-import type { ActionConfig, ButtonConfig, NumpadKey } from "../types/numdeck";
+import type { ActionConfig, ButtonConfig, InstalledAppInfo, NumpadKey } from "../types/numdeck";
 
 interface KeyEditorDrawerProps {
   selectedKey: NumpadKey | null;
@@ -85,6 +88,34 @@ export default function KeyEditorDrawer({
   const [scriptDir, setScriptDir] = useState("");
   const [hotkeyCombo, setHotkeyCombo] = useState("Ctrl+Shift+M");
   const [saving, setSaving] = useState(false);
+  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
+  const [loadingApps, setLoadingApps] = useState(false);
+  const [appSearch, setAppSearch] = useState("");
+  const [showAppPicker, setShowAppPicker] = useState(false);
+
+  const loadInstalledApps = async () => {
+    setLoadingApps(true);
+    try {
+      const list = await invoke<InstalledAppInfo[]>("list_installed_apps");
+      setInstalledApps(list);
+    } catch (err) {
+      console.error("Failed to list installed apps:", err);
+    } finally {
+      setLoadingApps(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedKey && actionType === "app" && installedApps.length === 0) {
+      loadInstalledApps();
+    }
+  }, [selectedKey, actionType]);
+
+  const filteredApps = useMemo(() => {
+    const q = appSearch.trim().toLowerCase();
+    if (!q) return installedApps;
+    return installedApps.filter((a) => a.name.toLowerCase().includes(q));
+  }, [installedApps, appSearch]);
 
   useEffect(() => {
     if (!selectedKey) return;
@@ -351,6 +382,84 @@ export default function KeyEditorDrawer({
 
           {actionType === "app" && (
             <div className="space-y-3 rounded-xl border border-deck-border bg-deck-bg/50 p-4">
+              {/* Installed PC App Picker */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">
+                    Pick Installed PC App
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={loadInstalledApps}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300"
+                      title="Refresh installed apps"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingApps ? "animate-spin" : ""}`} />
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAppPicker((v) => !v)}
+                      className="text-[11px] font-semibold text-indigo-300 hover:text-indigo-200"
+                    >
+                      {showAppPicker ? "Hide list" : `Show apps (${installedApps.length})`}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
+                  <input
+                    type="text"
+                    value={appSearch}
+                    onFocus={() => setShowAppPicker(true)}
+                    onChange={(e) => {
+                      setAppSearch(e.target.value);
+                      setShowAppPicker(true);
+                    }}
+                    placeholder="Search installed apps (e.g. Chrome, VS Code, Discord)..."
+                    className="w-full rounded-lg border border-deck-border bg-deck-card py-2 pl-8 pr-3 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                {showAppPicker && (
+                  <div className="mt-2 max-h-40 overflow-y-auto rounded-lg border border-deck-border bg-deck-surface/95 p-1">
+                    {loadingApps ? (
+                      <div className="px-2.5 py-2 text-xs text-slate-400">Scanning PC apps...</div>
+                    ) : filteredApps.length === 0 ? (
+                      <div className="px-2.5 py-2 text-xs text-slate-500">
+                        No matching apps found
+                      </div>
+                    ) : (
+                      filteredApps.map((app) => {
+                        const isSelected = appTarget === app.path;
+                        return (
+                          <button
+                            key={app.path}
+                            type="button"
+                            onClick={() => {
+                              setAppTarget(app.path);
+                              setLabel(app.name);
+                              setShowAppPicker(false);
+                              setAppSearch("");
+                            }}
+                            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                              isSelected
+                                ? "bg-indigo-600/30 text-indigo-200"
+                                : "text-slate-200 hover:bg-deck-card"
+                            }`}
+                          >
+                            <span className="truncate font-medium">{app.name}</span>
+                            <span className="ml-2 shrink-0 text-[10px] text-slate-500">Select</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-300">
                   Executable, Shortcut, or URL
@@ -381,7 +490,7 @@ export default function KeyEditorDrawer({
                   type="text"
                   value={appArgs}
                   onChange={(e) => setAppArgs(e.target.value)}
-                  placeholder="--profile Default"
+                  placeholder="--new-window"
                   className="w-full rounded-lg border border-deck-border bg-deck-card px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
                 />
               </div>

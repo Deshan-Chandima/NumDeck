@@ -1,8 +1,100 @@
 use crate::audio::AudioEngine;
 use crate::config::ActionConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledAppInfo {
+    pub name: String,
+    pub path: String,
+}
+
+/// Scans Windows Start Menu shortcut folders to list installed desktop apps
+/// so users can pick any app directly without hunting for `.exe` paths.
+pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            roots.push(Path::new(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+        if let Ok(progdata) = std::env::var("ProgramData") {
+            roots.push(Path::new(&progdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+
+        fn walk_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<InstalledAppInfo>) {
+            let entries = match fs::read_dir(dir) {
+                Ok(e) => e,
+                Err(_) => return,
+            };
+
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_dir(&path, seen, out);
+                    continue;
+                }
+
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("lnk") | Some("url")) {
+                    continue;
+                }
+
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let name = stem.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("uninstall")
+                    || lower.contains("readme")
+                    || lower.contains("license")
+                    || lower.contains("release notes")
+                    || lower.starts_with("help")
+                    || lower.ends_with(" help")
+                {
+                    continue;
+                }
+
+                if seen.insert(lower) {
+                    if let Some(path_str) = path.to_str() {
+                        out.push(InstalledAppInfo {
+                            name,
+                            path: path_str.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            if root.exists() {
+                walk_dir(&root, &mut seen, &mut apps);
+            }
+        }
+
+        apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        apps
+    }
+
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -45,43 +137,77 @@ pub fn execute_action(
 }
 
 fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
-    let trimmed = target.trim();
+    let trimmed = target.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
         return Err("App target is empty".into());
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let is_url_or_shortcut = lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.ends_with(".lnk")
-        || lower.ends_with(".url");
-
     #[cfg(windows)]
     {
-        if is_url_or_shortcut {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/C", "start", "", trimmed]);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.spawn()
-                .map_err(|e| format!("Failed to open '{trimmed}': {e}"))?;
-            return Ok(());
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn to_wide_null(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
         }
 
-        let mut cmd = Command::new(trimmed);
-        if let Some(arg_str) = args {
-            let a = arg_str.trim();
-            if !a.is_empty() {
-                cmd.args(split_args(a));
-            }
+        let verb_w = to_wide_null("open");
+        let file_w = to_wide_null(trimmed);
+
+        let args_w = args
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(to_wide_null);
+        let dir_w = Path::new(trimmed)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .and_then(|p| p.to_str())
+            .map(to_wide_null);
+
+        // ShellExecuteW requires COM initialized on the calling thread to resolve
+        // `.lnk` shortcuts and Shell extensions reliably from background threads.
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                args_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                dir_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        if com_hr.is_ok() {
+            unsafe { CoUninitialize() };
         }
-        cmd.spawn()
-            .map_err(|e| format!("Failed to launch '{trimmed}': {e}"))?;
+
+        // ShellExecuteW returns an HINSTANCE > 32 on success.
+        if (result.0 as isize) <= 32 {
+            return Err(format!(
+                "Windows ShellExecuteW failed (code {}) for '{trimmed}'",
+                result.0 as isize
+            ));
+        }
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (is_url_or_shortcut, args);
+        let _ = args;
         Err("App launching is only supported on Windows".into())
     }
 }
@@ -149,28 +275,6 @@ fn run_script_silently(command: &str, working_dir: Option<&str>) -> Result<(), S
         let _ = (working_dir, Path::new(trimmed));
         Err("Silent script execution is only supported on Windows".into())
     }
-}
-
-fn split_args(input: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in input.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !current.is_empty() {
-                    result.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        result.push(current);
-    }
-    result
 }
 
 #[cfg(windows)]

@@ -159,16 +159,15 @@ static EVENT_TX: OnceLock<mpsc::Sender<HookEvent>> = OnceLock::new();
 
 #[cfg(windows)]
 #[inline]
-fn query_os_numlock_on() -> bool {
+fn query_initial_os_numlock_on() -> bool {
     // Low-order bit (0x0001) indicates toggle state (1 = ON, 0 = OFF).
-    // Must be called from a thread with a Win32 message loop (the hook thread)
-    // to always reflect the live hardware toggle state.
+    // Valid on startup when the thread's key-state table is freshly initialized.
     unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0 }
 }
 
 #[cfg(not(windows))]
 #[inline]
-fn query_os_numlock_on() -> bool {
+fn query_initial_os_numlock_on() -> bool {
     false
 }
 
@@ -237,8 +236,8 @@ unsafe extern "system" fn keyboard_hook_proc(
             let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            // Track physical NumLock toggles directly (immune to Win32 GetKeyState
-            // thread-queue staleness on headless hook threads).
+            // Track physical NumLock toggles atomically (immune to Win32 GetKeyState
+            // thread-queue staleness on headless background threads).
             if kbd.vkCode == VK_NUMLOCK.0 as u32 {
                 if is_key_down {
                     if !RUNTIME.numlock_key_down.swap(true, Ordering::SeqCst) {
@@ -255,7 +254,8 @@ unsafe extern "system" fn keyboard_hook_proc(
 
             let is_extended = (kbd.flags.0 & LLKHF_EXTENDED.0) != 0;
 
-            // Self-heal NumLock state if a physical Numpad digit/nav VK proves its hardware state.
+            // Self-heal NumLock state whenever a physical Numpad digit/nav VK
+            // directly proves the hardware toggle state.
             let vk = kbd.vkCode as u16;
             let inferred_numlock = if (vk >= VK_NUMPAD0.0 && vk <= VK_NUMPAD9.0)
                 || vk == VK_DECIMAL.0
@@ -354,7 +354,7 @@ impl HookManager {
                     RUNTIME.hook_thread_id.store(tid, Ordering::SeqCst);
                     RUNTIME
                         .numlock_on
-                        .store(query_os_numlock_on(), Ordering::SeqCst);
+                        .store(query_initial_os_numlock_on(), Ordering::SeqCst);
 
                     let hmod = GetModuleHandleW(None).unwrap_or_default();
                     let hook = match SetWindowsHookExW(

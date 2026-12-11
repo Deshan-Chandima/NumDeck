@@ -75,3 +75,8 @@ export interface AudioDeviceInfo {
   name: string;
   is_default: boolean;
 }
+
+export interface InstalledAppInfo {
+  name: string;
+  path: string;
+}

@@ -4,6 +4,7 @@ pub mod config;
 pub mod hook;
 pub mod tray;
 
+use actions::InstalledAppInfo;
 use audio::{AudioDeviceInfo, AudioEngine};
 use config::{ActionConfig, AppConfig, AppSettings, ButtonConfig, ConfigStore};
 use hook::{DeckTriggerMode, HookEvent, HookManager, HookStatus, KeyInterceptAction, NumpadKey};
@@ -173,6 +174,11 @@ fn list_audio_devices() -> Vec<AudioDeviceInfo> {
 }
 
 #[tauri::command]
+fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    actions::list_installed_apps()
+}
+
+#[tauri::command]
 fn stop_all_sounds(audio: State<'_, AudioEngine>) {
     audio.stop_all();
 }
@@ -184,12 +190,36 @@ fn test_action(
     action: ActionConfig,
 ) -> Result<(), String> {
     let (primary, secondary) = config.audio_devices();
-    actions::execute_action_async(action, audio.inner().clone(), primary, secondary);
-    Ok(())
+    actions::execute_action(&action, audio.inner(), primary, secondary)
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\NumDeck_SingleInstance_Mutex")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(handle)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _instance_guard = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => {
+            eprintln!("NumDeck is already running in the background.");
+            return;
+        }
+    };
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -314,6 +344,7 @@ pub fn run() {
             upsert_button,
             clear_button,
             list_audio_devices,
+            list_installed_apps,
             stop_all_sounds,
             test_action
         ])
