@@ -193,8 +193,33 @@ fn test_action(
     actions::execute_action(&action, audio.inner(), primary, secondary)
 }
 
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\NumDeck_SingleInstance_Mutex")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(handle)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _instance_guard = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => {
+            eprintln!("NumDeck is already running in the background.");
+            return;
+        }
+    };
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,

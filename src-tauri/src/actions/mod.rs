@@ -147,6 +147,9 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -167,6 +170,10 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
             .and_then(|p| p.to_str())
             .map(to_wide_null);
 
+        // ShellExecuteW requires COM initialized on the calling thread to resolve
+        // `.lnk` shortcuts and Shell extensions reliably from background threads.
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+
         let result = unsafe {
             ShellExecuteW(
                 None,
@@ -183,6 +190,10 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
                 SW_SHOWNORMAL,
             )
         };
+
+        if com_hr.is_ok() {
+            unsafe { CoUninitialize() };
+        }
 
         // ShellExecuteW returns an HINSTANCE > 32 on success.
         if (result.0 as isize) <= 32 {
