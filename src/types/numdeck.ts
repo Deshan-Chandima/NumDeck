@@ -86,4 +86,5 @@ export interface AudioDeviceInfo {
 export interface InstalledAppInfo {
   name: string;
   path: string;
+  args?: string | null;
 }

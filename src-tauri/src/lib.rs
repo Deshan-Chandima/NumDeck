@@ -217,8 +217,33 @@ fn acquire_single_instance_guard() -> Option<windows::Win32::Foundation::HANDLE>
     }
 }
 
+/// Clears IDE/Electron environment variables (especially `ELECTRON_RUN_AS_NODE`)
+/// before any worker threads start so launched Electron apps (FACEIT, Discord,
+/// VS Code, Antigravity IDE, Spotify, etc.) open as GUI apps instead of exiting
+/// immediately as headless Node.js processes.
+fn sanitize_process_environment() {
+    const POISON_VARS: &[&str] = &[
+        "ELECTRON_RUN_AS_NODE",
+        "ELECTRON_NO_ATTACH_CONSOLE",
+        "NODE_OPTIONS",
+        "VSCODE_IPC_HOOK",
+        "VSCODE_PID",
+        "VSCODE_CWD",
+        "VSCODE_ESM_ENTRYPOINT",
+        "VSCODE_CRASH_REPORTER_PROCESS_TYPE",
+        "VSCODE_CODE_CACHE_PATH",
+        "VSCODE_NLS_CONFIG",
+        "VSCODE_HANDLES_UNCAUGHT_ERRORS",
+    ];
+    for key in POISON_VARS {
+        std::env::remove_var(key);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    sanitize_process_environment();
+
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance_guard() {
         Some(h) => h,

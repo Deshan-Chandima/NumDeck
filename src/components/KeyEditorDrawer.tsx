@@ -434,24 +434,31 @@ export default function KeyEditorDrawer({
                     ) : (
                       filteredApps.map((app) => {
                         const isSelected = appTarget === app.path;
+                        const fileName = app.path.split(/[\\/]/).pop() ?? app.path;
                         return (
                           <button
                             key={app.path}
                             type="button"
                             onClick={() => {
                               setAppTarget(app.path);
+                              setAppArgs(app.args ?? "");
                               setLabel(app.name);
                               setShowAppPicker(false);
                               setAppSearch("");
                             }}
-                            className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                            className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                               isSelected
                                 ? "bg-indigo-600/30 text-indigo-200"
                                 : "text-slate-200 hover:bg-deck-card"
                             }`}
                           >
-                            <span className="truncate font-medium">{app.name}</span>
-                            <span className="ml-2 shrink-0 text-[10px] text-slate-500">Select</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium">{app.name}</div>
+                              <div className="truncate font-mono text-[10px] text-slate-400">
+                                {fileName}
+                              </div>
+                            </div>
+                            <span className="shrink-0 text-[10px] text-slate-500">Select</span>
                           </button>
                         );
                       })

@@ -11,13 +11,120 @@ use std::thread;
 pub struct InstalledAppInfo {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub args: Option<String>,
 }
 
-/// Scans Windows Start Menu shortcut folders to list installed desktop apps
-/// so users can pick any app directly without hunting for `.exe` paths.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct ResolvedShortcut {
+    target_path: String,
+    args: Option<String>,
+    working_dir: Option<String>,
+}
+
+/// Resolves a Windows `.lnk` shortcut using native COM `IShellLinkW` + `IPersistFile`
+/// to extract the real `.exe` path, launch arguments, and working directory.
+#[cfg(windows)]
+fn resolve_lnk_shortcut(lnk_path: &Path) -> Option<ResolvedShortcut> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let wide_path: Vec<u16> = OsStr::new(lnk_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let shell_link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist_file: IPersistFile = shell_link.cast().ok()?;
+        persist_file
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ)
+            .ok()?;
+
+        let mut target_buf = [0u16; 1024];
+        let mut find_data = WIN32_FIND_DATAW::default();
+        if shell_link
+            .GetPath(&mut target_buf, &mut find_data, 0)
+            .is_err()
+        {
+            return None;
+        }
+        let target_len = target_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(target_buf.len());
+        let target_path = String::from_utf16_lossy(&target_buf[..target_len])
+            .trim()
+            .to_string();
+        if target_path.is_empty() {
+            return None;
+        }
+
+        let mut args_buf = [0u16; 1024];
+        let args = if shell_link.GetArguments(&mut args_buf).is_ok() {
+            let len = args_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(args_buf.len());
+            let s = String::from_utf16_lossy(&args_buf[..len])
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+
+        let mut dir_buf = [0u16; 1024];
+        let working_dir = if shell_link.GetWorkingDirectory(&mut dir_buf).is_ok() {
+            let len = dir_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dir_buf.len());
+            let s = String::from_utf16_lossy(&dir_buf[..len])
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+
+        Some(ResolvedShortcut {
+            target_path,
+            args,
+            working_dir,
+        })
+    }
+}
+
+/// Scans Windows Start Menu shortcut folders and resolves `.lnk` shortcuts to
+/// their real `.exe` targets + arguments so users can pick any installed app
+/// cleanly without hunting for paths.
 pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
     #[cfg(windows)]
     {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+
+        let com_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+
         let mut roots = Vec::new();
         if let Ok(appdata) = std::env::var("APPDATA") {
             roots.push(Path::new(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
@@ -70,10 +177,26 @@ pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
                 }
 
                 if seen.insert(lower) {
-                    if let Some(path_str) = path.to_str() {
+                    // Prefer the resolved real `.exe` target + arguments when available,
+                    // falling back to the `.lnk`/`.url` path for UWP/Store/web shortcuts.
+                    let resolved = if ext.as_deref() == Some("lnk") {
+                        resolve_lnk_shortcut(&path)
+                            .filter(|r| Path::new(&r.target_path).exists())
+                    } else {
+                        None
+                    };
+
+                    if let Some(r) = resolved {
+                        out.push(InstalledAppInfo {
+                            name,
+                            path: r.target_path,
+                            args: r.args,
+                        });
+                    } else if let Some(path_str) = path.to_str() {
                         out.push(InstalledAppInfo {
                             name,
                             path: path_str.to_string(),
+                            args: None,
                         });
                     }
                 }
@@ -84,6 +207,10 @@ pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
             if root.exists() {
                 walk_dir(&root, &mut seen, &mut apps);
             }
+        }
+
+        if com_hr.is_ok() {
+            unsafe { CoUninitialize() };
         }
 
         apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
@@ -164,42 +291,65 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
             OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
         }
 
-        let lower = trimmed.to_ascii_lowercase();
-        let preserve_shell_workdir = lower.ends_with(".lnk")
-            || lower.ends_with(".url")
-            || lower.starts_with("http://")
-            || lower.starts_with("https://");
+        // ShellExecuteW requires COM initialized on the calling thread to resolve
+        // `.lnk` shortcuts and Shell extensions reliably from background threads.
+        let com_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
 
-        let verb_w = to_wide_null("open");
-        let file_w = to_wide_null(trimmed);
-
-        let args_w = args
+        // If target is a `.lnk` shortcut whose target `.exe` exists on disk, resolve it
+        // directly so stale/deleted WorkingDirectories (common in auto-updating Electron/
+        // Squirrel apps like FACEIT or Discord) never prevent the app from starting.
+        let mut launch_target = trimmed.to_string();
+        let mut launch_args: Option<String> = args
             .map(str::trim)
             .filter(|a| !a.is_empty())
-            .map(to_wide_null);
+            .map(|s| s.to_string());
+        let mut launch_dir: Option<String> = None;
 
-        // Only set lpDirectory for direct executables — NEVER override the built-in
-        // WorkingDirectory stored inside `.lnk` shortcuts (e.g. FACEIT, Discord, Spotify).
-        let dir_w = if preserve_shell_workdir {
-            None
-        } else {
-            Path::new(trimmed)
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".lnk") {
+            if let Some(resolved) = resolve_lnk_shortcut(Path::new(trimmed)) {
+                let target_path = Path::new(&resolved.target_path);
+                if target_path.exists() {
+                    launch_target = resolved.target_path.clone();
+                    if launch_args.is_none() {
+                        launch_args = resolved.args;
+                    }
+                    // Use the shortcut's WorkingDirectory ONLY if it still exists on disk;
+                    // otherwise fall back to the `.exe`'s parent folder.
+                    launch_dir = resolved
+                        .working_dir
+                        .filter(|d| Path::new(d).exists())
+                        .or_else(|| {
+                            target_path
+                                .parent()
+                                .filter(|p| p.exists())
+                                .and_then(|p| p.to_str())
+                                .map(|s| s.to_string())
+                        });
+                }
+            }
+        } else if !lower.ends_with(".url")
+            && !lower.starts_with("http://")
+            && !lower.starts_with("https://")
+        {
+            launch_dir = Path::new(&launch_target)
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty() && p.exists())
                 .and_then(|p| p.to_str())
-                .map(to_wide_null)
-        };
+                .map(|s| s.to_string());
+        }
+
+        let verb_w = to_wide_null("open");
+        let file_w = to_wide_null(&launch_target);
+        let args_w = launch_args.as_deref().map(to_wide_null);
+        let dir_w = launch_dir.as_deref().map(to_wide_null);
 
         // Allow the launched app or browser (e.g. Chrome) to come to the foreground
         // instead of opening behind the currently focused window.
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
-
-        // ShellExecuteW requires COM initialized on the calling thread to resolve
-        // `.lnk` shortcuts and Shell extensions reliably from background threads.
-        let com_hr =
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
 
         let result = unsafe {
             ShellExecuteW(
@@ -225,7 +375,7 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
         // ShellExecuteW returns an HINSTANCE > 32 on success.
         if (result.0 as isize) <= 32 {
             return Err(format!(
-                "Windows ShellExecuteW failed (code {}) for '{trimmed}'",
+                "Windows ShellExecuteW failed (code {}) for '{launch_target}'",
                 result.0 as isize
             ));
         }
@@ -446,4 +596,26 @@ fn parse_hotkey_tokens(combo: &str) -> Result<Vec<u16>, String> {
     }
 
     Ok(vks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_apps_resolve_real_executables() {
+        let apps = list_installed_apps();
+        assert!(!apps.is_empty(), "Expected at least one installed app on Windows");
+        let exe_count = apps
+            .iter()
+            .filter(|a| a.path.to_ascii_lowercase().ends_with(".exe"))
+            .count();
+        assert!(exe_count > 0, "Expected .lnk shortcuts to resolve to .exe paths");
+        for app in apps.iter().filter(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.contains("faceit") || n.contains("discord") || n.contains("antigravity")
+        }) {
+            println!("Resolved app: {} => {} (args: {:?})", app.name, app.path, app.args);
+        }
+    }
 }
