@@ -19,9 +19,17 @@ struct PageChangedPayload {
     name: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ActionFeedbackPayload {
+    key: NumpadKey,
+    label: String,
+    ok: bool,
+    message: String,
+}
+
 #[tauri::command]
 fn get_hook_status(hook: State<'_, HookManager>) -> HookStatus {
-    hook.status()
+    hook.sync_numlock()
 }
 
 #[tauri::command]
@@ -301,11 +309,29 @@ pub fn run() {
                             ) {
                                 if let Some(button) = store.active_button(payload.key) {
                                     let (primary, secondary) = store.audio_devices();
+                                    let feedback_app = app_handle.clone();
+                                    let btn_label = button.label.clone();
+                                    let btn_key = payload.key;
                                     actions::execute_action_async(
                                         button.action,
                                         audio.inner().clone(),
                                         primary,
                                         secondary,
+                                        move |res| {
+                                            let (ok, message) = match res {
+                                                Ok(()) => (true, format!("Triggered {btn_label}")),
+                                                Err(err) => (false, err),
+                                            };
+                                            let _ = feedback_app.emit(
+                                                "numdeck://action-feedback",
+                                                ActionFeedbackPayload {
+                                                    key: btn_key,
+                                                    label: btn_label,
+                                                    ok,
+                                                    message,
+                                                },
+                                            );
+                                        },
                                     );
                                 }
                             }
@@ -313,16 +339,22 @@ pub fn run() {
                     }
                 }
                 HookEvent::NumLockToggled => {
-                    if let Some(mgr) = app_handle.try_state::<HookManager>() {
-                        let status = mgr.status();
-                        let _ = app_handle.emit("numdeck://hook-status", status);
-                        let msg = if status.is_deck_active {
-                            "Deck Mode ACTIVE"
-                        } else {
-                            "Deck Mode INACTIVE (Normal Numpad)"
-                        };
-                        tray::notify_if_enabled(&app_handle, msg);
-                    }
+                    // Wait 25ms on a detached thread so Windows finishes toggling the
+                    // hardware LED, then read the true kernel NumLock state and emit.
+                    let app_clone = app_handle.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        if let Some(mgr) = app_clone.try_state::<HookManager>() {
+                            let status = mgr.sync_numlock();
+                            let _ = app_clone.emit("numdeck://hook-status", status);
+                            let msg = if status.is_deck_active {
+                                "Deck Mode ACTIVE"
+                            } else {
+                                "Deck Mode INACTIVE (Normal Numpad)"
+                            };
+                            tray::notify_if_enabled(&app_clone, msg);
+                        }
+                    });
                 }
             })?;
 

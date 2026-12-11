@@ -104,16 +104,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Executes an action asynchronously on a background thread so the keyboard
 /// hook dispatcher and UI thread are never blocked.
-pub fn execute_action_async(
+pub fn execute_action_async<F>(
     action: ActionConfig,
     audio: AudioEngine,
     primary_device: Option<String>,
     secondary_device: Option<String>,
-) {
+    on_complete: F,
+) where
+    F: FnOnce(Result<(), String>) + Send + 'static,
+{
     thread::spawn(move || {
-        if let Err(err) = execute_action(&action, &audio, primary_device, secondary_device) {
+        let res = execute_action(&action, &audio, primary_device, secondary_device);
+        if let Err(ref err) = res {
             eprintln!("NumDeck action error: {err}");
         }
+        on_complete(res);
     });
 }
 
@@ -151,11 +156,19 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
         use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL,
+        };
 
         fn to_wide_null(s: &str) -> Vec<u16> {
             OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
         }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let preserve_shell_workdir = lower.ends_with(".lnk")
+            || lower.ends_with(".url")
+            || lower.starts_with("http://")
+            || lower.starts_with("https://");
 
         let verb_w = to_wide_null("open");
         let file_w = to_wide_null(trimmed);
@@ -164,15 +177,29 @@ fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(to_wide_null);
-        let dir_w = Path::new(trimmed)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty() && p.exists())
-            .and_then(|p| p.to_str())
-            .map(to_wide_null);
+
+        // Only set lpDirectory for direct executables — NEVER override the built-in
+        // WorkingDirectory stored inside `.lnk` shortcuts (e.g. FACEIT, Discord, Spotify).
+        let dir_w = if preserve_shell_workdir {
+            None
+        } else {
+            Path::new(trimmed)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && p.exists())
+                .and_then(|p| p.to_str())
+                .map(to_wide_null)
+        };
+
+        // Allow the launched app or browser (e.g. Chrome) to come to the foreground
+        // instead of opening behind the currently focused window.
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
 
         // ShellExecuteW requires COM initialized on the calling thread to resolve
         // `.lnk` shortcuts and Shell extensions reliably from background threads.
-        let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let com_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
 
         let result = unsafe {
             ShellExecuteW(
