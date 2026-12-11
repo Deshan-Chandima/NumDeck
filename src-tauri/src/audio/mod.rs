@@ -68,7 +68,7 @@ impl AudioEngine {
     ) -> Result<(), String> {
         let raw_bytes = fs::read(file_path)
             .map_err(|e| format!("Failed to read audio file '{file_path}': {e}"))?;
-        let data = Arc::new(raw_bytes);
+        let data: Arc<[u8]> = Arc::from(raw_bytes);
         let volume = (volume_percent.min(100) as f32) / 100.0;
 
         // Build target list: primary always plays; secondary plays if set and distinct.

@@ -116,6 +116,8 @@ pub enum HookEvent {
 struct HookRuntimeState {
     running: AtomicBool,
     deck_mode_enabled: AtomicBool,
+    numlock_on: AtomicBool,
+    numlock_key_down: AtomicBool,
     trigger_mode: AtomicU8,
     swallowed_keys_mask: AtomicU32,
     hook_thread_id: AtomicU32,
@@ -126,6 +128,8 @@ impl HookRuntimeState {
         Self {
             running: AtomicBool::new(false),
             deck_mode_enabled: AtomicBool::new(true),
+            numlock_on: AtomicBool::new(false),
+            numlock_key_down: AtomicBool::new(false),
             trigger_mode: AtomicU8::new(0), // NumlockOn default
             swallowed_keys_mask: AtomicU32::new(0),
             hook_thread_id: AtomicU32::new(0),
@@ -142,7 +146,7 @@ impl HookRuntimeState {
         if !self.deck_mode_enabled.load(Ordering::Relaxed) {
             return false;
         }
-        let numlock_on = is_numlock_on();
+        let numlock_on = self.numlock_on.load(Ordering::Relaxed);
         match self.trigger_mode() {
             DeckTriggerMode::NumlockOn => numlock_on,
             DeckTriggerMode::NumlockOff => !numlock_on,
@@ -155,15 +159,22 @@ static EVENT_TX: OnceLock<mpsc::Sender<HookEvent>> = OnceLock::new();
 
 #[cfg(windows)]
 #[inline]
-pub fn is_numlock_on() -> bool {
+fn query_os_numlock_on() -> bool {
     // Low-order bit (0x0001) indicates toggle state (1 = ON, 0 = OFF).
+    // Must be called from a thread with a Win32 message loop (the hook thread)
+    // to always reflect the live hardware toggle state.
     unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0 }
 }
 
 #[cfg(not(windows))]
 #[inline]
-pub fn is_numlock_on() -> bool {
+fn query_os_numlock_on() -> bool {
     false
+}
+
+#[inline]
+pub fn is_numlock_on() -> bool {
+    RUNTIME.numlock_on.load(Ordering::Relaxed)
 }
 
 /// Maps a Windows virtual-key code + extended-key flag to a physical Numpad key.
@@ -226,15 +237,56 @@ unsafe extern "system" fn keyboard_hook_proc(
             let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            // Notify UI when NumLock is toggled so the status indicator stays in sync.
-            if is_key_up && kbd.vkCode == VK_NUMLOCK.0 as u32 {
-                if let Some(tx) = EVENT_TX.get() {
-                    let _ = tx.send(HookEvent::NumLockToggled);
+            // Track physical NumLock toggles directly (immune to Win32 GetKeyState
+            // thread-queue staleness on headless hook threads).
+            if kbd.vkCode == VK_NUMLOCK.0 as u32 {
+                if is_key_down {
+                    if !RUNTIME.numlock_key_down.swap(true, Ordering::SeqCst) {
+                        RUNTIME.numlock_on.fetch_xor(true, Ordering::SeqCst);
+                        if let Some(tx) = EVENT_TX.get() {
+                            let _ = tx.send(HookEvent::NumLockToggled);
+                        }
+                    }
+                } else if is_key_up {
+                    RUNTIME.numlock_key_down.store(false, Ordering::SeqCst);
                 }
                 return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
             }
 
             let is_extended = (kbd.flags.0 & LLKHF_EXTENDED.0) != 0;
+
+            // Self-heal NumLock state if a physical Numpad digit/nav VK proves its hardware state.
+            let vk = kbd.vkCode as u16;
+            let inferred_numlock = if (vk >= VK_NUMPAD0.0 && vk <= VK_NUMPAD9.0)
+                || vk == VK_DECIMAL.0
+            {
+                Some(true)
+            } else if !is_extended
+                && (vk == VK_INSERT.0
+                    || vk == VK_END.0
+                    || vk == VK_DOWN.0
+                    || vk == VK_NEXT.0
+                    || vk == VK_LEFT.0
+                    || vk == VK_CLEAR.0
+                    || vk == VK_RIGHT.0
+                    || vk == VK_HOME.0
+                    || vk == VK_UP.0
+                    || vk == VK_PRIOR.0
+                    || vk == VK_DELETE.0)
+            {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(actual) = inferred_numlock {
+                let prev = RUNTIME.numlock_on.swap(actual, Ordering::SeqCst);
+                if prev != actual {
+                    if let Some(tx) = EVENT_TX.get() {
+                        let _ = tx.send(HookEvent::NumLockToggled);
+                    }
+                }
+            }
+
             if let Some(numpad_key) = map_numpad_key(kbd.vkCode, is_extended) {
                 let bit = numpad_key.bit_mask();
 
@@ -300,6 +352,9 @@ impl HookManager {
                 .spawn(move || unsafe {
                     let tid = GetCurrentThreadId();
                     RUNTIME.hook_thread_id.store(tid, Ordering::SeqCst);
+                    RUNTIME
+                        .numlock_on
+                        .store(query_os_numlock_on(), Ordering::SeqCst);
 
                     let hmod = GetModuleHandleW(None).unwrap_or_default();
                     let hook = match SetWindowsHookExW(
