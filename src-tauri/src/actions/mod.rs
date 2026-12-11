@@ -1,0 +1,318 @@
+use crate::audio::AudioEngine;
+use crate::config::ActionConfig;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Executes an action asynchronously on a background thread so the keyboard
+/// hook dispatcher and UI thread are never blocked.
+pub fn execute_action_async(
+    action: ActionConfig,
+    audio: AudioEngine,
+    primary_device: Option<String>,
+    secondary_device: Option<String>,
+) {
+    thread::spawn(move || {
+        if let Err(err) = execute_action(&action, &audio, primary_device, secondary_device) {
+            eprintln!("NumDeck action error: {err}");
+        }
+    });
+}
+
+pub fn execute_action(
+    action: &ActionConfig,
+    audio: &AudioEngine,
+    primary_device: Option<String>,
+    secondary_device: Option<String>,
+) -> Result<(), String> {
+    match action {
+        ActionConfig::Sound { path, volume } => {
+            audio.play_sound(path, *volume, primary_device, secondary_device)
+        }
+        ActionConfig::App { target, args } => launch_app(target, args.as_deref()),
+        ActionConfig::Script {
+            command,
+            working_dir,
+        } => run_script_silently(command, working_dir.as_deref()),
+        ActionConfig::Hotkey { keys } => simulate_hotkey(keys),
+    }
+}
+
+fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("App target is empty".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let is_url_or_shortcut = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.ends_with(".lnk")
+        || lower.ends_with(".url");
+
+    #[cfg(windows)]
+    {
+        if is_url_or_shortcut {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/C", "start", "", trimmed]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+                .map_err(|e| format!("Failed to open '{trimmed}': {e}"))?;
+            return Ok(());
+        }
+
+        let mut cmd = Command::new(trimmed);
+        if let Some(arg_str) = args {
+            let a = arg_str.trim();
+            if !a.is_empty() {
+                cmd.args(split_args(a));
+            }
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch '{trimmed}': {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (is_url_or_shortcut, args);
+        Err("App launching is only supported on Windows".into())
+    }
+}
+
+fn run_script_silently(command: &str, working_dir: Option<&str>) -> Result<(), String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Script command is empty".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let path = Path::new(trimmed);
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+
+        let mut cmd = match ext.as_deref() {
+            Some("ps1") if path.exists() => {
+                let mut c = Command::new("powershell.exe");
+                c.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    trimmed,
+                ]);
+                c
+            }
+            Some("py") if path.exists() => {
+                let mut c = Command::new("python");
+                c.arg(trimmed);
+                c
+            }
+            Some("bat") | Some("cmd") if path.exists() => {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", trimmed]);
+                c
+            }
+            _ => {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", trimmed]);
+                c
+            }
+        };
+
+        if let Some(dir) = working_dir {
+            let d = dir.trim();
+            if !d.is_empty() {
+                cmd.current_dir(d);
+            }
+        }
+
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to execute script '{trimmed}': {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (working_dir, Path::new(trimmed));
+        Err("Silent script execution is only supported on Windows".into())
+    }
+}
+
+fn split_args(input: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ' ' | '\t' if !in_quotes => {
+                if !current.is_empty() {
+                    result.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        result.push(current);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn simulate_hotkey(combo: &str) -> Result<(), String> {
+    use std::mem::size_of;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+
+    let vks = parse_hotkey_tokens(combo)?;
+    if vks.is_empty() {
+        return Err("Hotkey combination is empty".into());
+    }
+
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(vks.len() * 2);
+
+    // Press all keys in order.
+    for &vk in &vks {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    // Release all keys in reverse order.
+    for &vk in vks.iter().rev() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(format!(
+            "SendInput only dispatched {sent}/{} events",
+            inputs.len()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn simulate_hotkey(_combo: &str) -> Result<(), String> {
+    Err("Hotkey simulation is only supported on Windows".into())
+}
+
+#[cfg(windows)]
+fn parse_hotkey_tokens(combo: &str) -> Result<Vec<u16>, String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+    let mut vks = Vec::new();
+    for raw_token in combo.split('+') {
+        let token = raw_token.trim().to_ascii_uppercase();
+        if token.is_empty() {
+            continue;
+        }
+        let vk: u16 = match token.as_str() {
+            "CTRL" | "CONTROL" | "LCTRL" => VK_CONTROL.0,
+            "RCTRL" => VK_RCONTROL.0,
+            "SHIFT" | "LSHIFT" => VK_SHIFT.0,
+            "RSHIFT" => VK_RSHIFT.0,
+            "ALT" | "LALT" => VK_MENU.0,
+            "RALT" => VK_RMENU.0,
+            "WIN" | "LWIN" | "SUPER" | "META" => VK_LWIN.0,
+            "RWIN" => VK_RWIN.0,
+            "ENTER" | "RETURN" => VK_RETURN.0,
+            "ESC" | "ESCAPE" => VK_ESCAPE.0,
+            "SPACE" | "SPACEBAR" => VK_SPACE.0,
+            "TAB" => VK_TAB.0,
+            "BACKSPACE" | "BS" => VK_BACK.0,
+            "DELETE" | "DEL" => VK_DELETE.0,
+            "INSERT" | "INS" => VK_INSERT.0,
+            "HOME" => VK_HOME.0,
+            "END" => VK_END.0,
+            "PAGEUP" | "PGUP" => VK_PRIOR.0,
+            "PAGEDOWN" | "PGDN" => VK_NEXT.0,
+            "UP" => VK_UP.0,
+            "DOWN" => VK_DOWN.0,
+            "LEFT" => VK_LEFT.0,
+            "RIGHT" => VK_RIGHT.0,
+            "PRINTSCREEN" | "PRTSC" => VK_SNAPSHOT.0,
+            "MEDIAPLAYPAUSE" | "PLAYPAUSE" => VK_MEDIA_PLAY_PAUSE.0,
+            "MEDIANEXT" | "NEXTTRACK" => VK_MEDIA_NEXT_TRACK.0,
+            "MEDIAPREV" | "PREVTRACK" => VK_MEDIA_PREV_TRACK.0,
+            "MEDIASTOP" => VK_MEDIA_STOP.0,
+            "VOLUMEMUTE" | "MUTE" => VK_VOLUME_MUTE.0,
+            "VOLUMEUP" | "VOLUP" => VK_VOLUME_UP.0,
+            "VOLUMEDOWN" | "VOLDOWN" => VK_VOLUME_DOWN.0,
+            "F1" => VK_F1.0,
+            "F2" => VK_F2.0,
+            "F3" => VK_F3.0,
+            "F4" => VK_F4.0,
+            "F5" => VK_F5.0,
+            "F6" => VK_F6.0,
+            "F7" => VK_F7.0,
+            "F8" => VK_F8.0,
+            "F9" => VK_F9.0,
+            "F10" => VK_F10.0,
+            "F11" => VK_F11.0,
+            "F12" => VK_F12.0,
+            "F13" => VK_F13.0,
+            "F14" => VK_F14.0,
+            "F15" => VK_F15.0,
+            "F16" => VK_F16.0,
+            "F17" => VK_F17.0,
+            "F18" => VK_F18.0,
+            "F19" => VK_F19.0,
+            "F20" => VK_F20.0,
+            "F21" => VK_F21.0,
+            "F22" => VK_F22.0,
+            "F23" => VK_F23.0,
+            "F24" => VK_F24.0,
+            single if single.len() == 1 => {
+                let b = single.as_bytes()[0];
+                if b.is_ascii_alphanumeric() {
+                    b as u16
+                } else {
+                    return Err(format!("Unsupported hotkey token: '{raw_token}'"));
+                }
+            }
+            _ => return Err(format!("Unknown hotkey token: '{raw_token}'")),
+        };
+        vks.push(vk);
+    }
+
+    Ok(vks)
+}
