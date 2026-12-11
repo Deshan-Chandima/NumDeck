@@ -8,6 +8,7 @@ import PageSwitcherBar from "./components/PageSwitcherBar";
 import SettingsPanel from "./components/SettingsPanel";
 import type {
   ActionConfig,
+  ActionFeedbackEvent,
   AppConfig,
   AppSettings,
   AudioDeviceInfo,
@@ -26,6 +27,10 @@ export default function App() {
   const [flashingKey, setFlashingKey] = useState<NumpadKey | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [lastActivity, setLastActivity] = useState<{
+    text: string;
+    ok: boolean;
+  } | null>(null);
 
   const flashTimer = useRef<number | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -33,7 +38,7 @@ export default function App() {
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2200);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
   const refreshAudioDevices = useCallback(async () => {
@@ -45,7 +50,18 @@ export default function App() {
     }
   }, []);
 
+  const syncLiveStatus = useCallback(async () => {
+    try {
+      const status = await invoke<HookStatus>("get_hook_status");
+      setHookStatus(status);
+    } catch {
+      // ignore transient errors during shutdown
+    }
+  }, []);
+
   useEffect(() => {
+    let cancelled = false;
+
     const init = async () => {
       try {
         const [cfg, status, devices] = await Promise.all([
@@ -53,40 +69,80 @@ export default function App() {
           invoke<HookStatus>("get_hook_status"),
           invoke<AudioDeviceInfo[]>("list_audio_devices"),
         ]);
-        setConfig(cfg);
-        setHookStatus(status);
-        setAudioDevices(devices);
+        if (!cancelled) {
+          setConfig(cfg);
+          setHookStatus(status);
+          setAudioDevices(devices);
+        }
       } catch (err) {
         console.error("Failed to initialize NumDeck:", err);
       }
     };
     init();
 
-    const unlistenKey = listen<KeyInterceptEvent>("numdeck://key-intercepted", (event) => {
-      setFlashingKey(event.payload.key);
+    const cleanups: Array<() => void> = [];
+    const register = async <T,>(eventName: string, handler: (payload: T) => void) => {
+      const unlisten = await listen<T>(eventName, (event) => {
+        if (!cancelled) handler(event.payload);
+      });
+      if (cancelled) {
+        unlisten();
+      } else {
+        cleanups.push(unlisten);
+      }
+    };
+
+    register<KeyInterceptEvent>("numdeck://key-intercepted", (payload) => {
+      setFlashingKey(payload.key);
       if (flashTimer.current) window.clearTimeout(flashTimer.current);
       flashTimer.current = window.setTimeout(() => setFlashingKey(null), 240);
+      setLastActivity({
+        text: `Key: ${payload.key} (${payload.action.replace("_", " ")})`,
+        ok: true,
+      });
     });
 
-    const unlistenHook = listen<HookStatus>("numdeck://hook-status", (event) => {
-      setHookStatus(event.payload);
+    register<HookStatus>("numdeck://hook-status", (payload) => {
+      setHookStatus(payload);
     });
 
-    const unlistenCfg = listen<AppConfig>("numdeck://config-updated", (event) => {
-      setConfig(event.payload);
+    register<AppConfig>("numdeck://config-updated", (payload) => {
+      setConfig(payload);
     });
 
-    const unlistenPage = listen<PageChangedEvent>("numdeck://page-changed", (event) => {
-      showToast(`Switched to page: ${event.payload.name}`);
+    register<PageChangedEvent>("numdeck://page-changed", (payload) => {
+      showToast(`Switched to page: ${payload.name}`);
+      setLastActivity({
+        text: `Page switched → ${payload.name}`,
+        ok: true,
+      });
     });
+
+    register<ActionFeedbackEvent>("numdeck://action-feedback", (payload) => {
+      setLastActivity({
+        text: `${payload.key} (${payload.label}): ${payload.message}`,
+        ok: payload.ok,
+      });
+      if (!payload.ok) {
+        showToast(`Action failed: ${payload.message}`);
+      }
+    });
+
+    // Keep live NumLock LED badge synced while the Settings window is open
+    // (0% background CPU when window is closed to tray, since WebView2 is destroyed).
+    const onFocus = () => {
+      syncLiveStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    const pollId = window.setInterval(syncLiveStatus, 600);
 
     return () => {
-      unlistenKey.then((fn) => fn());
-      unlistenHook.then((fn) => fn());
-      unlistenCfg.then((fn) => fn());
-      unlistenPage.then((fn) => fn());
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(pollId);
+      for (const fn of cleanups) fn();
     };
-  }, [showToast]);
+  }, [showToast, syncLiveStatus]);
 
   const activePage = config?.pages[config.active_page_index] ?? null;
 
@@ -254,6 +310,30 @@ export default function App() {
           />
         </div>
       </main>
+
+      {/* Live Status Footer */}
+      <footer className="flex items-center justify-between border-t border-deck-border bg-deck-surface/80 px-5 py-1.5 text-[11px] text-slate-400">
+        <div className="flex items-center gap-2 truncate">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              hookStatus?.running ? "bg-emerald-400" : "bg-rose-400"
+            }`}
+          />
+          <span className="truncate">
+            {lastActivity ? (
+              <span className={lastActivity.ok ? "text-slate-200" : "text-rose-300"}>
+                {lastActivity.text}
+              </span>
+            ) : (
+              "Ready — press NumLock to toggle Deck Mode, Numpad +/- to switch pages"
+            )}
+          </span>
+        </div>
+        <span className="shrink-0 font-mono text-[10px] text-slate-500">
+          Hook: {hookStatus?.running ? "ACTIVE" : "STOPPED"} · NumLock:{" "}
+          {hookStatus?.numlock_on ? "ON" : "OFF"}
+        </span>
+      </footer>
 
       {/* Key Editor Drawer */}
       <KeyEditorDrawer

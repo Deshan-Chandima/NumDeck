@@ -42,12 +42,18 @@ pub fn notify_if_enabled(app: &AppHandle, body: &str) {
         return;
     }
 
-    let _ = app
-        .notification()
-        .builder()
-        .title("NumDeck")
-        .body(body)
-        .show();
+    // Dispatch Windows WinRT toast on a detached thread so it can NEVER
+    // block or stall the keyboard event dispatcher.
+    let app_clone = app.clone();
+    let body_owned = body.to_string();
+    std::thread::spawn(move || {
+        let _ = app_clone
+            .notification()
+            .builder()
+            .title("NumDeck")
+            .body(&body_owned)
+            .show();
+    });
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {

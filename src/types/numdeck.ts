@@ -36,6 +36,13 @@ export interface PageChangedEvent {
   name: string;
 }
 
+export interface ActionFeedbackEvent {
+  key: NumpadKey;
+  label: string;
+  ok: boolean;
+  message: string;
+}
+
 export type ActionConfig =
   | { type: "sound"; path: string; volume: number }
   | { type: "app"; target: string; args?: string | null }

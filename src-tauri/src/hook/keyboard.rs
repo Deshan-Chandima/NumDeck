@@ -157,17 +157,17 @@ impl HookRuntimeState {
 static RUNTIME: HookRuntimeState = HookRuntimeState::new();
 static EVENT_TX: OnceLock<mpsc::Sender<HookEvent>> = OnceLock::new();
 
+/// Queries the live Windows kernel NumLock toggle state using a fresh one-shot
+/// thread so it is never affected by stale Win32 thread-local key-state tables.
 #[cfg(windows)]
-#[inline]
-fn query_initial_os_numlock_on() -> bool {
-    // Low-order bit (0x0001) indicates toggle state (1 = ON, 0 = OFF).
-    // Valid on startup when the thread's key-state table is freshly initialized.
-    unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0 }
+pub fn query_live_os_numlock_on() -> bool {
+    thread::spawn(|| unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0 })
+        .join()
+        .unwrap_or_else(|_| unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 0x0001) != 0 })
 }
 
 #[cfg(not(windows))]
-#[inline]
-fn query_initial_os_numlock_on() -> bool {
+pub fn query_live_os_numlock_on() -> bool {
     false
 }
 
@@ -176,14 +176,16 @@ pub fn is_numlock_on() -> bool {
     RUNTIME.numlock_on.load(Ordering::Relaxed)
 }
 
-/// Maps a Windows virtual-key code + extended-key flag to a physical Numpad key.
+/// Maps a Windows virtual-key code + hardware scan code + extended flag to a
+/// physical Numpad key.
 ///
 /// Correctly distinguishes physical Numpad keys from the dedicated navigation
-/// cluster when NumLock is OFF, and distinguishes Numpad Enter from main Enter
-/// using `LLKHF_EXTENDED`.
+/// cluster when NumLock is OFF, distinguishes Numpad Enter from main Enter
+/// using `LLKHF_EXTENDED`, and falls back to PC/AT scan codes for external USB
+/// keyboards.
 #[cfg(windows)]
 #[inline]
-fn map_numpad_key(vk_code: u32, is_extended: bool) -> Option<NumpadKey> {
+fn map_numpad_key(vk_code: u32, scan_code: u32, is_extended: bool) -> Option<NumpadKey> {
     let vk = vk_code as u16;
     match vk {
         x if x == VK_NUMPAD0.0 => Some(NumpadKey::Numpad0),
@@ -216,7 +218,15 @@ fn map_numpad_key(vk_code: u32, is_extended: bool) -> Option<NumpadKey> {
         x if !is_extended && x == VK_UP.0 => Some(NumpadKey::Numpad8),
         x if !is_extended && x == VK_PRIOR.0 => Some(NumpadKey::Numpad9),
         x if !is_extended && x == VK_DELETE.0 => Some(NumpadKey::NumpadDecimal),
-        _ => None,
+        // Hardware scan-code fallbacks for non-standard external USB keyboards.
+        _ => match (scan_code, is_extended) {
+            (0x4E, false) => Some(NumpadKey::NumpadAdd),
+            (0x4A, false) => Some(NumpadKey::NumpadSubtract),
+            (0x37, false) => Some(NumpadKey::NumpadMultiply),
+            (0x35, true) => Some(NumpadKey::NumpadDivide),
+            (0x1C, true) => Some(NumpadKey::NumpadEnter),
+            _ => None,
+        },
     }
 }
 
@@ -228,30 +238,31 @@ unsafe extern "system" fn keyboard_hook_proc(
 ) -> LRESULT {
     if n_code == HC_ACTION as i32 {
         let kbd = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+        let msg = w_param.0 as u32;
+        let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+        // Track NumLock toggles even if emitted by laptop EC/Fn drivers (LLKHF_INJECTED).
+        if kbd.vkCode == VK_NUMLOCK.0 as u32 {
+            if is_key_down {
+                if !RUNTIME.numlock_key_down.swap(true, Ordering::SeqCst) {
+                    RUNTIME.numlock_on.fetch_xor(true, Ordering::SeqCst);
+                    if let Some(tx) = EVENT_TX.get() {
+                        let _ = tx.send(HookEvent::NumLockToggled);
+                    }
+                }
+            } else if is_key_up {
+                RUNTIME.numlock_key_down.store(false, Ordering::SeqCst);
+                if let Some(tx) = EVENT_TX.get() {
+                    let _ = tx.send(HookEvent::NumLockToggled);
+                }
+            }
+            return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
+        }
 
         // Ignore synthetic keystrokes injected by SendInput (e.g. our own hotkey actions).
         let is_injected = (kbd.flags.0 & LLKHF_INJECTED.0) != 0;
         if !is_injected {
-            let msg = w_param.0 as u32;
-            let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-
-            // Track physical NumLock toggles atomically (immune to Win32 GetKeyState
-            // thread-queue staleness on headless background threads).
-            if kbd.vkCode == VK_NUMLOCK.0 as u32 {
-                if is_key_down {
-                    if !RUNTIME.numlock_key_down.swap(true, Ordering::SeqCst) {
-                        RUNTIME.numlock_on.fetch_xor(true, Ordering::SeqCst);
-                        if let Some(tx) = EVENT_TX.get() {
-                            let _ = tx.send(HookEvent::NumLockToggled);
-                        }
-                    }
-                } else if is_key_up {
-                    RUNTIME.numlock_key_down.store(false, Ordering::SeqCst);
-                }
-                return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
-            }
-
             let is_extended = (kbd.flags.0 & LLKHF_EXTENDED.0) != 0;
 
             // Self-heal NumLock state whenever a physical Numpad digit/nav VK
@@ -287,7 +298,7 @@ unsafe extern "system" fn keyboard_hook_proc(
                 }
             }
 
-            if let Some(numpad_key) = map_numpad_key(kbd.vkCode, is_extended) {
+            if let Some(numpad_key) = map_numpad_key(kbd.vkCode, kbd.scanCode, is_extended) {
                 let bit = numpad_key.bit_mask();
 
                 if is_key_down && RUNTIME.is_deck_active() {
@@ -332,6 +343,12 @@ impl HookManager {
             return Ok(Self);
         }
 
+        // Synchronously read true kernel NumLock state before returning so the
+        // initial UI status never races ahead of hook thread initialization.
+        RUNTIME
+            .numlock_on
+            .store(query_live_os_numlock_on(), Ordering::SeqCst);
+
         let (tx, rx) = mpsc::channel::<HookEvent>();
         let _ = EVENT_TX.set(tx);
 
@@ -352,9 +369,6 @@ impl HookManager {
                 .spawn(move || unsafe {
                     let tid = GetCurrentThreadId();
                     RUNTIME.hook_thread_id.store(tid, Ordering::SeqCst);
-                    RUNTIME
-                        .numlock_on
-                        .store(query_initial_os_numlock_on(), Ordering::SeqCst);
 
                     let hmod = GetModuleHandleW(None).unwrap_or_default();
                     let hook = match SetWindowsHookExW(
@@ -417,6 +431,12 @@ impl HookManager {
     pub fn toggle_deck_mode(&self) -> HookStatus {
         let prev = RUNTIME.deck_mode_enabled.load(Ordering::Relaxed);
         self.set_deck_mode_enabled(!prev)
+    }
+
+    pub fn sync_numlock(&self) -> HookStatus {
+        let live = query_live_os_numlock_on();
+        RUNTIME.numlock_on.store(live, Ordering::SeqCst);
+        self.status()
     }
 
     pub fn status(&self) -> HookStatus {
