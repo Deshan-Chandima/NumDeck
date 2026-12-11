@@ -2,12 +2,14 @@ pub mod actions;
 pub mod audio;
 pub mod config;
 pub mod hook;
+pub mod tray;
 
 use audio::{AudioDeviceInfo, AudioEngine};
 use config::{ActionConfig, AppConfig, AppSettings, ButtonConfig, ConfigStore};
 use hook::{DeckTriggerMode, HookEvent, HookManager, HookStatus, KeyInterceptAction, NumpadKey};
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use std::sync::atomic::Ordering;
+use tauri::{Emitter, Manager, RunEvent, State};
 
 #[derive(Debug, Clone, Serialize)]
 struct PageChangedPayload {
@@ -40,6 +42,12 @@ fn set_trigger_mode(
 fn toggle_deck_mode(app: tauri::AppHandle, hook: State<'_, HookManager>) -> HookStatus {
     let status = hook.toggle_deck_mode();
     let _ = app.emit("numdeck://hook-status", status);
+    let msg = if status.deck_mode_enabled {
+        "Deck Mode enabled"
+    } else {
+        "Deck Mode paused (Passthrough)"
+    };
+    tray::notify_if_enabled(&app, msg);
     status
 }
 
@@ -166,7 +174,7 @@ fn test_action(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_notification::init())
@@ -183,6 +191,8 @@ pub fn run() {
             app.manage(config_store);
             app.manage(audio_engine);
 
+            tray::setup_tray(app.handle())?;
+
             let app_handle = app.handle().clone();
             let hook_manager = HookManager::start(move |event| match event {
                 HookEvent::KeyPressed(payload) => {
@@ -195,7 +205,14 @@ pub fn run() {
                                     let _ = app_handle.emit("numdeck://config-updated", &cfg);
                                     let _ = app_handle.emit(
                                         "numdeck://page-changed",
-                                        PageChangedPayload { index, name },
+                                        PageChangedPayload {
+                                            index,
+                                            name: name.clone(),
+                                        },
+                                    );
+                                    tray::notify_if_enabled(
+                                        &app_handle,
+                                        &format!("Page switched: {name}"),
                                     );
                                 }
                             }
@@ -206,7 +223,14 @@ pub fn run() {
                                     let _ = app_handle.emit("numdeck://config-updated", &cfg);
                                     let _ = app_handle.emit(
                                         "numdeck://page-changed",
-                                        PageChangedPayload { index, name },
+                                        PageChangedPayload {
+                                            index,
+                                            name: name.clone(),
+                                        },
+                                    );
+                                    tray::notify_if_enabled(
+                                        &app_handle,
+                                        &format!("Page switched: {name}"),
                                     );
                                 }
                             }
@@ -231,7 +255,14 @@ pub fn run() {
                 }
                 HookEvent::NumLockToggled => {
                     if let Some(mgr) = app_handle.try_state::<HookManager>() {
-                        let _ = app_handle.emit("numdeck://hook-status", mgr.status());
+                        let status = mgr.status();
+                        let _ = app_handle.emit("numdeck://hook-status", status);
+                        let msg = if status.is_deck_active {
+                            "Deck Mode ACTIVE"
+                        } else {
+                            "Deck Mode INACTIVE (Normal Numpad)"
+                        };
+                        tray::notify_if_enabled(&app_handle, msg);
                     }
                 }
             })?;
@@ -257,6 +288,16 @@ pub fn run() {
             stop_all_sounds,
             test_action
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NumDeck");
+        .build(tauri::generate_context!())
+        .expect("error while building NumDeck");
+
+    // Keep the Rust background hook, audio engine, and system tray alive when the
+    // main WebView2 window is closed (destroying the WebView releases its RAM).
+    app.run(|_app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if !tray::ALLOW_APP_EXIT.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
