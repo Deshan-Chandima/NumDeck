@@ -154,7 +154,12 @@ export default function App() {
   };
 
   const handleTestAction = async (action: ActionConfig) => {
-    await invoke("test_action", { action });
+    try {
+      await invoke("test_action", { action });
+      showToast("Action triggered");
+    } catch (err) {
+      showToast(`Action failed: ${String(err)}`);
+    }
   };
 
   const handleSaveSettings = async (settings: AppSettings) => {

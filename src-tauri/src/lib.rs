@@ -184,8 +184,7 @@ fn test_action(
     action: ActionConfig,
 ) -> Result<(), String> {
     let (primary, secondary) = config.audio_devices();
-    actions::execute_action_async(action, audio.inner().clone(), primary, secondary);
-    Ok(())
+    actions::execute_action(&action, audio.inner(), primary, secondary)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

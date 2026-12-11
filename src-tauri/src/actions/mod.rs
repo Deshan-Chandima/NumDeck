@@ -45,43 +45,66 @@ pub fn execute_action(
 }
 
 fn launch_app(target: &str, args: Option<&str>) -> Result<(), String> {
-    let trimmed = target.trim();
+    let trimmed = target.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
         return Err("App target is empty".into());
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let is_url_or_shortcut = lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.ends_with(".lnk")
-        || lower.ends_with(".url");
-
     #[cfg(windows)]
     {
-        if is_url_or_shortcut {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.args(["/C", "start", "", trimmed]);
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.spawn()
-                .map_err(|e| format!("Failed to open '{trimmed}': {e}"))?;
-            return Ok(());
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn to_wide_null(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
         }
 
-        let mut cmd = Command::new(trimmed);
-        if let Some(arg_str) = args {
-            let a = arg_str.trim();
-            if !a.is_empty() {
-                cmd.args(split_args(a));
-            }
+        let verb_w = to_wide_null("open");
+        let file_w = to_wide_null(trimmed);
+
+        let args_w = args
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(to_wide_null);
+        let dir_w = Path::new(trimmed)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            .and_then(|p| p.to_str())
+            .map(to_wide_null);
+
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(file_w.as_ptr()),
+                args_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                dir_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                SW_SHOWNORMAL,
+            )
+        };
+
+        // ShellExecuteW returns an HINSTANCE > 32 on success.
+        if (result.0 as isize) <= 32 {
+            return Err(format!(
+                "Windows ShellExecuteW failed (code {}) for '{trimmed}'",
+                result.0 as isize
+            ));
         }
-        cmd.spawn()
-            .map_err(|e| format!("Failed to launch '{trimmed}': {e}"))?;
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (is_url_or_shortcut, args);
+        let _ = args;
         Err("App launching is only supported on Windows".into())
     }
 }
@@ -149,28 +172,6 @@ fn run_script_silently(command: &str, working_dir: Option<&str>) -> Result<(), S
         let _ = (working_dir, Path::new(trimmed));
         Err("Silent script execution is only supported on Windows".into())
     }
-}
-
-fn split_args(input: &str) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in input.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !current.is_empty() {
-                    result.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        result.push(current);
-    }
-    result
 }
 
 #[cfg(windows)]
