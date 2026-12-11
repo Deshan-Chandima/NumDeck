@@ -1,8 +1,100 @@
 use crate::audio::AudioEngine;
 use crate::config::ActionConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledAppInfo {
+    pub name: String,
+    pub path: String,
+}
+
+/// Scans Windows Start Menu shortcut folders to list installed desktop apps
+/// so users can pick any app directly without hunting for `.exe` paths.
+pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    #[cfg(windows)]
+    {
+        let mut roots = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            roots.push(Path::new(&appdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+        if let Ok(progdata) = std::env::var("ProgramData") {
+            roots.push(Path::new(&progdata).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+
+        fn walk_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<InstalledAppInfo>) {
+            let entries = match fs::read_dir(dir) {
+                Ok(e) => e,
+                Err(_) => return,
+            };
+
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_dir(&path, seen, out);
+                    continue;
+                }
+
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("lnk") | Some("url")) {
+                    continue;
+                }
+
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let name = stem.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("uninstall")
+                    || lower.contains("readme")
+                    || lower.contains("license")
+                    || lower.contains("release notes")
+                    || lower.starts_with("help")
+                    || lower.ends_with(" help")
+                {
+                    continue;
+                }
+
+                if seen.insert(lower) {
+                    if let Some(path_str) = path.to_str() {
+                        out.push(InstalledAppInfo {
+                            name,
+                            path: path_str.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            if root.exists() {
+                walk_dir(&root, &mut seen, &mut apps);
+            }
+        }
+
+        apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        apps
+    }
+
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;

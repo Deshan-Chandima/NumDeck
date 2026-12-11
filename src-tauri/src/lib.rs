@@ -4,6 +4,7 @@ pub mod config;
 pub mod hook;
 pub mod tray;
 
+use actions::InstalledAppInfo;
 use audio::{AudioDeviceInfo, AudioEngine};
 use config::{ActionConfig, AppConfig, AppSettings, ButtonConfig, ConfigStore};
 use hook::{DeckTriggerMode, HookEvent, HookManager, HookStatus, KeyInterceptAction, NumpadKey};
@@ -173,6 +174,11 @@ fn list_audio_devices() -> Vec<AudioDeviceInfo> {
 }
 
 #[tauri::command]
+fn list_installed_apps() -> Vec<InstalledAppInfo> {
+    actions::list_installed_apps()
+}
+
+#[tauri::command]
 fn stop_all_sounds(audio: State<'_, AudioEngine>) {
     audio.stop_all();
 }
@@ -313,6 +319,7 @@ pub fn run() {
             upsert_button,
             clear_button,
             list_audio_devices,
+            list_installed_apps,
             stop_all_sounds,
             test_action
         ])
